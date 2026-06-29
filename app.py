@@ -1,39 +1,6 @@
 """
-6-7 Counter — hybrid hand tracker
-==================================
-
-WHY THIS EXISTS (read this if you're learning CV):
-----------------------------------------------------
-MediaPipe's HandLandmarker is trained mostly on palm-facing and
-back-of-hand poses. During an actual "6-7" motion you hold your hands
-knife-edge (thumb up, palm facing sideways) and flip them up/down.
-From the camera's point of view that's a THIN sliver of a hand —
-MediaPipe's confidence collapses and it stops reporting landmarks for
-those frames.
-
-The fix is NOT to throw MediaPipe away. MediaPipe is still the only
-thing in this pipeline that tells us "this hand belongs to Left" vs
-"Right". Pure optical flow has no idea what a hand even is — it just
-tracks pixel motion, so it can't recover hand identity once you lose
-tracking, and it'll happily "track" your sleeve, your face, or the
-ceiling fan.
-
-So instead we run BOTH, working together:
-
-  1. MediaPipe runs on every frame and is the primary source of truth
-     whenever it has a confident detection.
-  2. When MediaPipe loses a hand (the knife-edge frames), we fall back
-     to Lucas-Kanade OPTICAL FLOW on a small patch of pixels we
-     remember from that hand's last known position. This is
-     "dead reckoning" — we don't know exactly where the hand is, but
-     we know how the pixels under it have moved, which is enough to
-     keep tracking UP/DOWN motion.
-  3. The instant MediaPipe sees the hand again, we snap back to its
-     real position so drift never accumulates for long.
-
-This is a very standard pattern in real CV systems: a heavy, accurate,
-but sometimes-blind detector (MediaPipe) is "bridged" by a cheap,
-always-on, but identity-blind motion estimator (optical flow).
+6-7 Counter — hybrid MediaPipe + Optical Flow
+Works with hands sideways/knife-edge.
 """
 
 import cv2
@@ -41,11 +8,10 @@ import numpy as np
 import mediapipe as mp
 import urllib.request
 import os
-import time
 from collections import deque
 
 # ─────────────────────────────────────────────────────────────────────────────
-# 1.  Download the MediaPipe model if missing
+# 1.  Download model if missing
 # ─────────────────────────────────────────────────────────────────────────────
 model_path = 'hand_landmarker.task'
 if not os.path.exists(model_path):
@@ -56,13 +22,41 @@ if not os.path.exists(model_path):
     print("Done!")
 
 # ─────────────────────────────────────────────────────────────────────────────
-# 2.  MediaPipe setup
-#
-#  Thresholds are lowered from the defaults (0.5) to 0.3. This makes
-#  MediaPipe MUCH more willing to report a hand even when the silhouette
-#  is thin (knife-edge angle). You'll get a few more false positives in
-#  exchange, which is a good trade here because our state machine
-#  (CONFIRM_FRAMES) already filters out one-off noise.
+# 2.  Open webcam — try indices 0,1,2 with both DSHOW (Windows) and default
+# ─────────────────────────────────────────────────────────────────────────────
+def open_camera():
+    backends = [cv2.CAP_DSHOW, cv2.CAP_ANY]   # DSHOW is much faster on Windows
+    for backend in backends:
+        for index in range(3):
+            cap = cv2.VideoCapture(index, backend)
+            if cap.isOpened():
+                ret, frame = cap.read()
+                if ret and frame is not None:
+                    print(f"Camera opened: index={index} backend={'DSHOW' if backend==cv2.CAP_DSHOW else 'ANY'}")
+                    return cap
+                cap.release()
+    return None
+
+cap = open_camera()
+if cap is None:
+    print("\nERROR: Could not open any webcam.")
+    print("Things to try:")
+    print("  1. Make sure no other app (Teams, Zoom, OBS) is using the camera.")
+    print("  2. Check Windows privacy settings: Settings > Privacy > Camera")
+    print("  3. Try unplugging and replugging a USB camera.")
+    exit(1)
+
+cap.set(cv2.CAP_PROP_FRAME_WIDTH, 1280)
+cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 720)
+cap.set(cv2.CAP_PROP_FPS, 30)
+
+# Read actual resolution (camera may not support 1280x720)
+W = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
+H = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+print(f"Camera resolution: {W}x{H}")
+
+# ─────────────────────────────────────────────────────────────────────────────
+# 3.  MediaPipe setup
 # ─────────────────────────────────────────────────────────────────────────────
 BaseOptions           = mp.tasks.BaseOptions
 HandLandmarker        = mp.tasks.vision.HandLandmarker
@@ -73,297 +67,265 @@ options = HandLandmarkerOptions(
     base_options=BaseOptions(model_asset_path=model_path),
     running_mode=VisionRunningMode.IMAGE,
     num_hands=2,
-    min_hand_detection_confidence=0.3,   # was 0.5 — catch more knife-edge frames
-    min_hand_presence_confidence=0.3,    # was 0.5
-    min_tracking_confidence=0.3,         # was 0.4
+    min_hand_detection_confidence=0.3,
+    min_hand_presence_confidence=0.3,
+    min_tracking_confidence=0.3,
 )
 
 # ─────────────────────────────────────────────────────────────────────────────
-# 3.  Tuning constants
+# 4.  Constants
 # ─────────────────────────────────────────────────────────────────────────────
-HISTORY          = 8      # frames of y-history kept per hand for direction calc
-MOVE_THRESH      = 0.006  # min normalised y-change to count as movement
-CONFIRM_FRAMES   = 4      # consecutive frames a pattern must hold to count
-STALE_LIMIT      = 12     # max consecutive frames we'll trust optical-flow-only
-                           # tracking before we consider the hand "lost" for real
-FLOW_PATCH_HALF  = 45     # half-size (px) of the square patch around a hand
-                           # we feed into optical flow when MediaPipe misses it
+HISTORY        = 10     # rolling window of y-positions for direction smoothing
+MOVE_THRESH    = 0.005  # normalised-y delta to call something UP/DOWN
+CONFIRM_FRAMES = 5      # frames a pattern must hold before it counts
+STALE_LIMIT    = 15     # max frames we trust optical flow without MediaPipe
+PATCH_HALF     = 50     # half-size of the flow tracking patch (pixels)
 
-TRACK_LANDMARKS = [0, 5, 17]   # wrist, index MCP, pinky MCP — visible at all angles
+# Landmarks visible from all hand angles (wrist, index MCP, pinky MCP)
+TRACK_LMS = [0, 5, 17]
 
 COLORS = {
     "UP":    (0, 255, 80),
     "DOWN":  (0, 80, 255),
-    "STILL": (180, 180, 180),
+    "STILL": (160, 160, 160),
 }
 
+# Lucas-Kanade optical flow parameters
+LK_PARAMS = dict(
+    winSize  = (25, 25),
+    maxLevel = 3,
+    criteria = (cv2.TERM_CRITERIA_EPS | cv2.TERM_CRITERIA_COUNT, 20, 0.03),
+)
 
 # ─────────────────────────────────────────────────────────────────────────────
-# 4.  HandTracker
-#
-#  Each hand (Left/Right) gets one of these. It holds:
-#   - a rolling window of y-positions (normalised 0..1) used to compute
-#     UP/DOWN/STILL direction
-#   - the last known pixel position, used to seed optical flow when
-#     MediaPipe can't see the hand
-#   - a small grid of points (for Lucas-Kanade flow) sampled from that
-#     last known position
+# 5.  HandTracker class
 # ─────────────────────────────────────────────────────────────────────────────
 class HandTracker:
     def __init__(self):
-        self.ys = deque(maxlen=HISTORY)
-        self.last_px = None        # (x, y) in pixel coords, last known position
-        self.last_norm_y = None    # last known normalised y (0..1), for flow updates
-        self.flow_points = None    # np.float32 array of points to track via LK flow
-        self.stale_frames = 0      # how many consecutive frames we've been flow-only
-        self.active = False        # was this hand seen (by either method) this frame
+        self.ys          = deque(maxlen=HISTORY)
+        self.last_px     = None   # (x, y) pixels — last known centre
+        self.last_norm_y = None   # last known normalised y
+        self.flow_pts    = None   # points for LK flow (np.float32, shape Nx1x2)
+        self.stale       = 0      # consecutive flow-only frames
+        self.active      = False
 
-    def reset(self):
-        self.ys.clear()
-        self.last_px = None
-        self.last_norm_y = None
-        self.flow_points = None
-        self.stale_frames = 0
-        self.active = False
+    # ── called when MediaPipe sees this hand ──────────────────────────────
+    def mp_update(self, lm_list, w, h):
+        avg_y = sum(lm_list[i].y for i in TRACK_LMS) / len(TRACK_LMS)
+        avg_x = sum(lm_list[i].x for i in TRACK_LMS) / len(TRACK_LMS)
+        self.ys.append(avg_y)
+        self.last_norm_y = avg_y
+        self.last_px     = (avg_x * w, avg_y * h)
+        self.stale       = 0
+        self.active      = True
+        self._reseed(w, h)
 
-    def mediapipe_update(self, lm_list, w, h):
-        """Called when MediaPipe confidently found this hand this frame."""
-        avg_y_norm = sum(lm_list[i].y for i in TRACK_LANDMARKS) / len(TRACK_LANDMARKS)
-        avg_x_norm = sum(lm_list[i].x for i in TRACK_LANDMARKS) / len(TRACK_LANDMARKS)
-        self.ys.append(avg_y_norm)
-        self.last_norm_y = avg_y_norm
-        self.last_px = (avg_x_norm * w, avg_y_norm * h)
-        self.stale_frames = 0
-        self.active = True
-        self._reseed_flow_points(w, h)
-
-    def flow_update(self, dy_px, w, h):
-        """Called when MediaPipe missed this hand but optical flow gave us
-        a pixel y-displacement (dy_px) for the patch we were tracking."""
-        if self.last_px is None or self.last_norm_y is None:
-            self.active = False
+    # ── called when MediaPipe missed; dy is pixel displacement from flow ──
+    def flow_update(self, dy, w, h):
+        if self.last_norm_y is None:
             return
-        dy_norm = dy_px / h
-        new_norm_y = self.last_norm_y + dy_norm
-        new_norm_y = min(1.0, max(0.0, new_norm_y))
-        self.ys.append(new_norm_y)
-        self.last_norm_y = new_norm_y
-        self.last_px = (self.last_px[0], self.last_px[1] + dy_px)
-        self.stale_frames += 1
-        self.active = True
+        new_y = max(0.0, min(1.0, self.last_norm_y + dy / h))
+        self.ys.append(new_y)
+        self.last_norm_y       = new_y
+        cx, cy                 = self.last_px
+        self.last_px           = (cx, cy + dy)
+        # update flow_pts positions so they stay centred on the hand
+        if self.flow_pts is not None:
+            self.flow_pts = self.flow_pts + np.array([0, dy], dtype=np.float32)
+        self.stale  += 1
+        self.active  = True
 
-    def _reseed_flow_points(self, w, h):
-        """Build a small grid of points around the current position for
-        Lucas-Kanade optical flow to track next time we need it."""
+    def _reseed(self, w, h):
+        """Grid of 9 points around the current position for LK flow."""
         if self.last_px is None:
-            self.flow_points = None
+            self.flow_pts = None
             return
         cx, cy = self.last_px
         pts = []
-        for dx in (-FLOW_PATCH_HALF, 0, FLOW_PATCH_HALF):
-            for dy in (-FLOW_PATCH_HALF, 0, FLOW_PATCH_HALF):
-                px = min(w - 1, max(0, cx + dx))
-                py = min(h - 1, max(0, cy + dy))
-                pts.append([px, py])
-        self.flow_points = np.array(pts, dtype=np.float32).reshape(-1, 1, 2)
+        for dx in (-PATCH_HALF, 0, PATCH_HALF):
+            for dy_off in (-PATCH_HALF, 0, PATCH_HALF):
+                px = float(np.clip(cx + dx, 0, w - 1))
+                py = float(np.clip(cy + dy_off, 0, h - 1))
+                pts.append([[px, py]])
+        self.flow_pts = np.array(pts, dtype=np.float32)
 
-    def direction(self) -> str:
+    def direction(self):
         if len(self.ys) < 4:
             return 'STILL'
-        mid = len(self.ys) // 2
-        ys = list(self.ys)
-        old_avg = sum(ys[:mid]) / mid
-        new_avg = sum(ys[mid:]) / (len(ys) - mid)
-        delta = new_avg - old_avg
-        if delta < -MOVE_THRESH:
+        ys  = list(self.ys)
+        mid = len(ys) // 2
+        old = sum(ys[:mid]) / mid
+        new = sum(ys[mid:]) / (len(ys) - mid)
+        d   = new - old   # positive = hand went DOWN (y grows downward)
+        if d < -MOVE_THRESH:
             return 'UP'
-        elif delta > MOVE_THRESH:
+        if d >  MOVE_THRESH:
             return 'DOWN'
         return 'STILL'
 
-
-trackers = {"Left": HandTracker(), "Right": HandTracker()}
-
-# ─────────────────────────────────────────────────────────────────────────────
-# 5.  Counter state machine  (unchanged logic, still solid)
-# ─────────────────────────────────────────────────────────────────────────────
-count = 0
-phase = None
-confirm_a = 0
-confirm_b = 0
-
-
-def classify_pair(dir_left: str, dir_right: str):
-    if dir_left == 'DOWN' and dir_right == 'UP':
-        return 'A'
-    if dir_left == 'UP' and dir_right == 'DOWN':
-        return 'B'
-    return None
+    def reset(self):
+        self.ys.clear()
+        self.last_px     = None
+        self.last_norm_y = None
+        self.flow_pts    = None
+        self.stale       = 0
+        self.active      = False
 
 
 # ─────────────────────────────────────────────────────────────────────────────
 # 6.  Optical flow helper
-#
-#  Lucas-Kanade (cv2.calcOpticalFlowPyrLK) needs a previous grayscale
-#  frame and a set of points in that frame. It returns where those
-#  points moved to in the new frame. We only care about the average
-#  vertical displacement of the points, which is all we need to know
-#  whether the hand swung up or down.
 # ─────────────────────────────────────────────────────────────────────────────
-lk_params = dict(
-    winSize=(21, 21),
-    maxLevel=3,
-    criteria=(cv2.TERM_CRITERIA_EPS | cv2.TERM_CRITERIA_COUNT, 20, 0.03),
-)
-
-
-def estimate_flow_dy(prev_gray, gray, points):
-    """Returns mean y-displacement (px) of `points` from prev_gray to gray,
-    or None if flow tracking failed for too many points."""
-    if points is None or prev_gray is None:
+def flow_dy(prev_gray, gray, pts):
+    """Return median y-displacement of pts from prev_gray→gray, or None."""
+    if prev_gray is None or pts is None or len(pts) < 3:
         return None
-    new_pts, status, _err = cv2.calcOpticalFlowPyrLK(prev_gray, gray, points, None, **lk_params)
+    new_pts, status, _ = cv2.calcOpticalFlowPyrLK(
+        prev_gray, gray, pts, None, **LK_PARAMS)
     if new_pts is None or status is None:
         return None
-    status = status.reshape(-1)
-    good_new = new_pts[status == 1]
-    good_old = points[status == 1]
-    if len(good_new) < 3:   # need at least a few surviving points to trust it
+    ok  = status.ravel() == 1
+    if ok.sum() < 3:
         return None
-    dy = (good_new[:, 0, 1] - good_old[:, 0, 1])
-    return float(np.mean(dy))
+    dy  = new_pts[ok, 0, 1] - pts[ok, 0, 1]
+    return float(np.median(dy))
 
 
 # ─────────────────────────────────────────────────────────────────────────────
-# 7.  Webcam loop
+# 7.  State machine
 # ─────────────────────────────────────────────────────────────────────────────
-cap = cv2.VideoCapture(0)
-cap.set(cv2.CAP_PROP_FRAME_WIDTH, 1280)
-cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 720)
+trackers  = {"Left": HandTracker(), "Right": HandTracker()}
+count     = 0
+phase     = None   # None / 'A' / 'B'
+confirm_a = 0
+confirm_b = 0
 
-print("────────────────────────────────────────")
-print("6 7 Counter (hybrid: MediaPipe + optical flow)")
-print("Press Q to quit")
-print("Move BOTH hands in OPPOSITE directions — sideways/knife-edge is fine now.")
-print("────────────────────────────────────────")
+def classify(dl, dr):
+    if dl == 'DOWN' and dr == 'UP':   return 'A'
+    if dl == 'UP'   and dr == 'DOWN': return 'B'
+    return None
+
+# ─────────────────────────────────────────────────────────────────────────────
+# 8.  Main loop
+# ─────────────────────────────────────────────────────────────────────────────
+print("\n────────────────────────────────────────────────────────────")
+print("6 7 Counter ready!  Hold BOTH hands in front of the camera.")
+print("Move them in OPPOSITE vertical directions simultaneously.")
+print("The window title bar shows 'MP'=MediaPipe / 'FL'=optical flow.")
+print("Press Q in the video window to quit.")
+print("────────────────────────────────────────────────────────────\n")
 
 prev_gray = None
 
 with HandLandmarker.create_from_options(options) as landmarker:
-    while cap.isOpened():
+    while True:
         ret, frame = cap.read()
-        if not ret:
-            break
+        if not ret or frame is None:
+            print("Warning: dropped frame, retrying…")
+            continue  # DON'T break — just skip the bad frame
 
         frame = cv2.flip(frame, 1)
-        h, w, _ = frame.shape
-        gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+        h, w  = frame.shape[:2]
+        gray  = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+        rgb   = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
 
-        rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
         mp_img = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb)
         result = landmarker.detect(mp_img)
 
-        # ── Parse MediaPipe detections ────────────────────────────────────
+        # Parse detections
         detected = {}
         if result.hand_landmarks and result.handedness:
-            for lm_list, handed in zip(result.hand_landmarks, result.handedness):
-                label = handed[0].category_name   # 'Left' or 'Right' (post-flip, user POV)
-                detected[label] = lm_list
+            for lms, handed in zip(result.hand_landmarks, result.handedness):
+                detected[handed[0].category_name] = lms
 
-        # ── Update each tracker: MediaPipe if seen, else optical flow,
-        #    else mark inactive ───────────────────────────────────────────
-        dirs = {}
-        sources = {}   # for the on-screen status line: "MP" or "FLOW" or "-"
+        # Update trackers
+        dirs    = {}
+        sources = {}
 
         for label in ("Left", "Right"):
-            tracker = trackers[label]
+            t = trackers[label]
 
             if label in detected:
-                tracker.mediapipe_update(detected[label], w, h)
+                t.mp_update(detected[label], w, h)
                 sources[label] = "MP"
-            else:
-                dy = estimate_flow_dy(prev_gray, gray, tracker.flow_points)
-                if dy is not None and tracker.stale_frames < STALE_LIMIT:
-                    tracker.flow_update(dy, w, h)
-                    tracker.flow_points = tracker.flow_points  # keep tracking same points
-                    sources[label] = "FLOW"
+
+            elif t.last_px is not None and t.stale < STALE_LIMIT:
+                dy = flow_dy(prev_gray, gray, t.flow_pts)
+                if dy is not None:
+                    t.flow_update(dy, w, h)
+                    sources[label] = "FL"
                 else:
-                    tracker.reset()
+                    t.reset()
                     sources[label] = "-"
+            else:
+                t.reset()
+                sources[label] = "-"
 
-            dirs[label] = tracker.direction() if tracker.active else 'STILL'
+            dirs[label] = t.direction() if t.active else 'STILL'
 
-            # ── Draw ────────────────────────────────────────────────────
-            if tracker.active and tracker.last_px is not None:
-                x, y = int(tracker.last_px[0]), int(tracker.last_px[1])
-                color = COLORS[dirs[label]]
-                thickness = cv2.FILLED if sources[label] == "MP" else 2
-                cv2.circle(frame, (x, y), 18, color, thickness)
-                cv2.circle(frame, (x, y), 18, (255, 255, 255), 2)
-                tag = f"{label} {dirs[label]} ({sources[label]})"
-                cv2.putText(frame, tag, (x - 70, y - 25),
-                            cv2.FONT_HERSHEY_SIMPLEX, 0.6, color, 2)
+            # Draw
+            if t.active and t.last_px is not None:
+                cx, cy = int(t.last_px[0]), int(t.last_px[1])
+                col    = COLORS[dirs[label]]
+                fill   = cv2.FILLED if sources[label] == "MP" else 2
+                cv2.circle(frame, (cx, cy), 20, col, fill)
+                cv2.circle(frame, (cx, cy), 20, (255, 255, 255), 2)
+                cv2.putText(frame, f"{label} {dirs[label]} ({sources[label]})",
+                            (cx - 75, cy - 28),
+                            cv2.FONT_HERSHEY_SIMPLEX, 0.65, col, 2)
 
+                # Show skeleton dots when MediaPipe is active
                 if label in detected:
-                    lm_list = detected[label]
-                    for idx in [5, 17]:
-                        lx = int(lm_list[idx].x * w)
-                        ly = int(lm_list[idx].y * h)
-                        cv2.circle(frame, (lx, ly), 6, color, cv2.FILLED)
-                        cv2.line(frame, (x, y), (lx, ly), color, 1)
+                    for idx in TRACK_LMS:
+                        lx = int(detected[label][idx].x * w)
+                        ly = int(detected[label][idx].y * h)
+                        cv2.circle(frame, (lx, ly), 6, col, cv2.FILLED)
 
-        # ── State machine ──────────────────────────────────────────────────
-        both_visible = trackers["Left"].active and trackers["Right"].active
-        current_pattern = classify_pair(dirs["Left"], dirs["Right"]) if both_visible else None
+        # State machine
+        both = trackers["Left"].active and trackers["Right"].active
+        pat  = classify(dirs["Left"], dirs["Right"]) if both else None
 
-        if current_pattern == 'A':
-            confirm_a += 1
-            confirm_b = 0
-        elif current_pattern == 'B':
-            confirm_b += 1
-            confirm_a = 0
-        else:
-            confirm_a = max(0, confirm_a - 1)
-            confirm_b = max(0, confirm_b - 1)
+        if   pat == 'A': confirm_a += 1; confirm_b  = 0
+        elif pat == 'B': confirm_b += 1; confirm_a  = 0
+        else:            confirm_a  = max(0, confirm_a - 1); confirm_b = max(0, confirm_b - 1)
 
-        if phase is None and confirm_a >= CONFIRM_FRAMES:
-            phase = 'A'
-        elif phase is None and confirm_b >= CONFIRM_FRAMES:
-            phase = 'B'
-        elif phase == 'A' and confirm_b >= CONFIRM_FRAMES:
-            count += 1
-            phase = 'B'
-            confirm_a = 0
-        elif phase == 'B' and confirm_a >= CONFIRM_FRAMES:
-            count += 1
-            phase = 'A'
-            confirm_b = 0
+        if   phase is None and confirm_a >= CONFIRM_FRAMES: phase = 'A'
+        elif phase is None and confirm_b >= CONFIRM_FRAMES: phase = 'B'
+        elif phase == 'A'  and confirm_b >= CONFIRM_FRAMES:
+            count += 1; phase = 'B'; confirm_a = 0
+        elif phase == 'B'  and confirm_a >= CONFIRM_FRAMES:
+            count += 1; phase = 'A'; confirm_b = 0
 
-        if not both_visible:
-            phase = None
-            confirm_a = 0
-            confirm_b = 0
+        if not both:
+            phase = None; confirm_a = 0; confirm_b = 0
 
         # ── Overlays ──────────────────────────────────────────────────────
         if phase == 'A':
-            cv2.putText(frame, "6...", (w // 2 - 80, h // 2),
+            cv2.putText(frame, "6...", (w // 2 - 90, h // 2),
                         cv2.FONT_HERSHEY_DUPLEX, 4, (0, 220, 0), 8)
         elif phase == 'B':
-            cv2.putText(frame, "7!!!", (w // 2 - 80, h // 2),
+            cv2.putText(frame, "7!!!", (w // 2 - 90, h // 2),
                         cv2.FONT_HERSHEY_DUPLEX, 4, (0, 60, 255), 8)
 
-        cv2.rectangle(frame, (8, 8), (360, 90), (0, 0, 0), -1)
+        # Counter box
+        cv2.rectangle(frame, (8, 8), (390, 90), (0, 0, 0), -1)
         cv2.putText(frame, f"6 7 COUNT: {count}", (18, 65),
                     cv2.FONT_HERSHEY_SIMPLEX, 1.4, (255, 255, 255), 3)
 
-        status = "Show BOTH hands" if not both_visible else \
-                 f"L:{dirs['Left']}({sources['Left']})  R:{dirs['Right']}({sources['Right']})  phase:{phase or '-'}"
-        cv2.rectangle(frame, (0, h - 40), (w, h), (0, 0, 0), -1)
-        cv2.putText(frame, status, (10, h - 10),
-                    cv2.FONT_HERSHEY_SIMPLEX, 0.7, (200, 200, 200), 2)
+        # Status bar
+        if both:
+            status = (f"L:{dirs['Left']}({sources['Left']})  "
+                      f"R:{dirs['Right']}({sources['Right']})  "
+                      f"phase:{phase or '-'}  "
+                      f"[A:{confirm_a} B:{confirm_b}]")
+        else:
+            status = ">>> Show BOTH hands to the camera <<<"
+        cv2.rectangle(frame, (0, h - 44), (w, h), (0, 0, 0), -1)
+        cv2.putText(frame, status, (10, h - 12),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.68, (200, 200, 200), 2)
 
         cv2.imshow("6 7 Counter", frame)
         prev_gray = gray
+
         if cv2.waitKey(1) & 0xFF == ord('q'):
             break
 
